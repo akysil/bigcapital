@@ -124,6 +124,7 @@ export class BillPaymentAccrualGL {
             exchangeRate: 1,
             debit: totalExGainOrLoss > 0 ? absExGainOrLoss : 0,
             credit: totalExGainOrLoss < 0 ? absExGainOrLoss : 0,
+            contactId: this.billPayment.vendorId,
             accountId: this.APAccountId,
             index: 3,
             accountNormal: AccountNormal.DEBIT,
