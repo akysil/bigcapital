@@ -1,3 +1,9 @@
+import { faker } from '@faker-js/faker';
+import { InventoryTransaction } from '@/modules/InventoryCost/models/InventoryTransaction';
+import { Item } from '@/modules/Items/models/Item';
+import { ItemEntry } from '@/modules/TransactionItemEntry/models/ItemEntry';
+import { authHeaders } from './_utils/gl';
+import { getTenantDb } from './_utils/reconciliation';
 import request = require('supertest');
 import { app, AuthorizationHeader, orgainzationId } from './init-app-test';
 
@@ -96,6 +102,87 @@ describe('Financial Statements (e2e)', () => {
       .set('Authorization', AuthorizationHeader)
       .expect(200);
   });
+
+  it.each(['SaleInvoice', 'SaleReceipt', 'Bill'])(
+    'by-items reports exclude embedded tax from %s amounts and weighted averages',
+    /** Seed stored lines directly because receipts have no tax mode switch. */
+    async (transactionType) => {
+      const db = await getTenantDb();
+      const purchase = transactionType === 'Bill';
+      const cost = purchase ? 'purchase_cost' : 'sold_cost';
+      const average = purchase ? 'average_cost_price' : 'average_sell_price';
+
+      /** Creates an isolated inventory item for the report filter. */
+      const createItem = () =>
+        Item.query(db).insert({ name: faker.string.uuid(), type: 'inventory' });
+      const inclusive = await createItem();
+      const exclusive = await createItem();
+
+      /** Records the entered rate on both the source line and its movement. */
+      const record = async (
+        itemId: number,
+        quantity: number,
+        rate: number,
+        isInclusiveTax: number,
+        taxRate: number,
+      ) => {
+        const transactionId = faker.number.int({ min: 100000, max: 999999 });
+        const line = { itemId, quantity, rate };
+        const entry = await ItemEntry.query(db).insert({
+          ...line,
+          referenceType: transactionType,
+          referenceId: String(transactionId),
+          isInclusiveTax,
+          taxRate,
+        });
+        await InventoryTransaction.query(db).insert({
+          ...line,
+          transactionType,
+          transactionId,
+          entryId: entry.id,
+          date: baseQuery.fromDate,
+          direction: purchase ? 'IN' : 'OUT',
+        });
+      };
+
+      /** Reads the two test items from the corresponding report. */
+      const report = async () => {
+        const res = await request(app.getHttpServer())
+          .get(
+            purchase
+              ? '/reports/purchases-by-items'
+              : '/reports/sales-by-items',
+          )
+          .query({ ...baseQuery, 'items_ids[]': [inclusive.id, exclusive.id] })
+          .set(authHeaders())
+          .expect(200);
+        return res.body.data;
+      };
+
+      await record(inclusive.id, 1, 120, 1, 20);
+      await record(exclusive.id, 1, 100, 0, 20);
+      const pair = await report();
+      await record(inclusive.id, 2, 40, 0, 20);
+      await record(exclusive.id, 2, 40, 1, 0);
+      const mixed = await report();
+
+      expect({ pair, mixed }).toMatchObject({
+        pair: {
+          items: [
+            { [cost]: 100, [average]: 100 },
+            { [cost]: 100, [average]: 100 },
+          ],
+          total: { [cost]: 200 },
+        },
+        mixed: {
+          items: [
+            { [cost]: 180, [average]: 60 },
+            { [cost]: 180, [average]: 60 },
+          ],
+        },
+      });
+    },
+  );
 
   it('/reports/sales-by-items (GET)', () => {
     return request(app.getHttpServer())
